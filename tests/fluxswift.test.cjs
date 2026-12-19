@@ -46,12 +46,15 @@ function fixture(t, key = '$quark', { storage = new Map(), platform, page } = {}
     if (platform) Object.defineProperty(w.navigator, 'platform', { value: platform });
     const calls = [];
     const replies = [];
+    const commands = new Map();
+    const lookups = [];
     Object.assign(w, {
         unsafeWindow: w, scrollTo() {}, structuredClone,
-        GM_info: { script: { name: 'FluxSwift', version: '1.0.0' } },
+        GM_info: { script: { name: 'FluxSwift', version: require('../package.json').version } },
         GM_getValue: (k, fallback) => storage.has(k) ? structuredClone(storage.get(k)) : fallback,
         GM_setValue: (k, v) => storage.set(k, structuredClone(v)),
         GM_deleteValue: k => storage.delete(k),
+        GM_registerMenuCommand: (label, callback) => commands.set(label, callback),
         GM_xmlhttpRequest(req) {
             calls.push(req);
             const reply = replies.shift() ?? ok;
@@ -67,6 +70,8 @@ function fixture(t, key = '$quark', { storage = new Map(), platform, page } = {}
     w.document.cookie = session + '; Path=/';
     $.fx.off = true;
     base.initDefaultConfig();
+    base.applyFluxVisibility();
+    base.registerMenuCommand();
     base.sleep = async () => {};
     base.addPageListener();
     download.addPageListener();
@@ -84,19 +89,30 @@ function fixture(t, key = '$quark', { storage = new Map(), platform, page } = {}
     base.waitForKeyElements = wait;
     const items = [{ ...fields }];
     const link = i => 'https://' + cdn + '/file-' + i + '?sign=abc%2B123&part=1';
+    const resolveLink = (row, index) => {
+        const id = row.fixtureIndex ?? index;
+        lookups.push(id);
+        return link(id);
+    };
     Object.assign(temp.main, {
         getSelectedList: key === '$guangya' ? async () => items : () => items,
         getSocialToken: async () => 'mock-social',
         getToken: () => 'mock-token',
         getUUID: () => 'mock-uuid',
-        getFileUrl: async (_, index) => ({ index, downloadUrl: link(index) }),
+        getFileUrl: async (row, index) => ({ index, downloadUrl: resolveLink(row, index) }),
         getFilesUrl: async rows => rows.map((row, i) => ({
-            ...row, [key === '$baidu' ? 'dlink' : 'downloadUrl']: link(i)
+            ...row, [key === '$baidu' ? 'dlink' : 'downloadUrl']: resolveLink(row, i)
         }))
     });
     storage.set('baidu_access_token', 'mock-baidu-token');
     base.getStorage = () => ({ token_type: 'Bearer', access_token: 'mock' });
-    base.post = async () => ({ code: 0, data: items.map((row, i) => ({ ...row, download_url: link(i) })) });
+    base.post = async (_, { fids }) => ({
+        code: 0,
+        data: Array.from(fids, fid => {
+            const i = items.findIndex(row => row.fid === fid);
+            return { ...items[i], download_url: resolveLink(items[i], i) };
+        })
+    });
 
     async function open(mode = 'fluxdown') {
         await press('.pl-button-mode[data-mode="' + mode + '"]');
@@ -111,7 +127,7 @@ function fixture(t, key = '$quark', { storage = new Map(), platform, page } = {}
         btn.trigger($.Event('click', { originalEvent: { isTrusted: true, preventDefault() {}, stopPropagation() {} } }));
         await delay(0);
     }
-    return { w, $, open, press, calls, replies, items, link, base, config, temp, storage };
+    return { w, $, open, press, calls, replies, items, link, base, config, temp, storage, commands, lookups };
 }
 
 for (const key of Object.keys(drives)) {
@@ -328,4 +344,243 @@ test('invalid links do not create a clickable transfer or change the file index'
     await press(single);
     const post = calls.find(req => req.method === 'POST');
     assert.equal(JSON.parse(post.data).filename, '可用.zip');
+});
+
+function toolbar($) {
+    const wrapper = $('.pl-button').first();
+    return wrapper.find('button').first()[0] || wrapper[0];
+}
+
+function toolbarLabel($) {
+    const copy = $('.pl-button').first().clone();
+    copy.find('.pl-dropdown-menu').remove();
+    return copy.text().replace(/\s+/g, '');
+}
+
+function onlyFixture(t, key = '$quark', page) {
+    return fixture(t, key, { page, storage: new Map([['fluxswift', { only: true }]]) });
+}
+
+const secondName = '单独获取 第二份.pdf';
+function addSecondFile(items) {
+    const second = { ...items[0], fixtureIndex: 1 };
+    for (const key of Object.keys(second)) {
+        if (second[key] === filename) second[key] = secondName;
+        if (second[key] === 'a') second[key] = 'b';
+    }
+    items.push(second);
+}
+
+for (const key of Object.keys(drives)) {
+    test(key + ' FluxDown-only sends a single selection once without opening the list', async t => {
+        const { $, press, base, calls, lookups, link } = onlyFixture(t, key);
+        const dialogs = t.mock.method(base, 'showMainDialog');
+        await delay(0);
+        assert.equal(toolbarLabel($), 'FluxDown下载');
+        assert.equal($('.pl-button .pl-button-mode').length, 0);
+        const target = toolbar($);
+        target.click();
+        await delay(0);
+        assert.deepEqual(lookups, [], 'untrusted page clicks cannot resolve links');
+        assert.equal(calls.length, 0);
+        await Promise.all([press(target), press(target)]);
+        assert.deepEqual(lookups, [0]);
+        assert.equal(dialogs.mock.callCount(), 0);
+        assert.equal($(single).length, 0);
+        const posts = calls.filter(req => req.method === 'POST');
+        assert.equal(posts.length, 1);
+        assert.equal(posts[0].url, 'http://127.0.0.1:17800/download');
+        const body = JSON.parse(posts[0].data);
+        assert.equal(body.filename, filename);
+        assert.equal(body.url, link(0) + (key === '$baidu' ? '&access_token=mock-baidu-token' : ''));
+        assert.equal(body.saveDir, undefined);
+    });
+
+    test(key + ' FluxDown-only defers each link lookup to its own row', async t => {
+        const { $, press, items, calls, lookups, link, temp } = onlyFixture(t, key);
+        addSecondFile(items);
+        await delay(0);
+        await press(toolbar($));
+        assert.equal($(single).length, 2);
+        const row = i => $('.item[data-index="' + i + '"]');
+        assert.ok(row(0).text().includes(filename));
+        assert.ok(row(1).text().includes(secondName));
+        assert.deepEqual(lookups, []);
+        assert.equal(calls.length, 0);
+        // A changed selection behind the dialog must not replace its snapshot.
+        temp.main.getSelectedList = () => [];
+        const second = row(1).find(single)[0];
+        second.click();
+        await delay(0);
+        assert.deepEqual(lookups, []);
+        await Promise.all([press(second), press(second)]);
+        assert.deepEqual(lookups, [1]);
+        const bodies = () => calls.filter(req => req.method === 'POST').map(req => JSON.parse(req.data));
+        assert.deepEqual(bodies().map(body => body.filename), [secondName]);
+        assert.equal(bodies()[0].url, link(1) + (key === '$baidu' ? '&access_token=mock-baidu-token' : ''));
+        await press(row(0).find(single)[0]);
+        assert.deepEqual(lookups, [1, 0]);
+        assert.deepEqual(bodies().map(body => body.filename), [secondName, filename]);
+    });
+}
+
+test('FluxDown-only persists, blocks page settings and can be disabled from the userscript menu', async t => {
+    const normal = fixture(t);
+    assert.equal(normal.base.fluxSettings().only, false);
+    normal.$('.listener-open-setting')[0].click();
+    await delay(0);
+    normal.$('[data-fs-toggle="aria2"]')[0].click();
+    normal.$('[data-fs-only]')[0].click();
+    await delay(0);
+    assert.equal(toolbarLabel(normal.$), 'FluxDown下载');
+    assert.equal(normal.base.fluxSettings().only, true);
+
+    const { w, $, base, commands, press, calls, open } = fixture(t, '$quark', { storage: normal.storage });
+    await delay(0);
+    assert.equal(toolbarLabel($), 'FluxDown下载');
+    // A stale or page-created settings entry must not get past the delegated handler.
+    const stale = $('<button class="pl-button-mode listener-open-setting">助手设置</button>').appendTo('body');
+    await press(stale[0]);
+    assert.equal($('[data-fs-only]').length, 0);
+    assert.equal(calls.length, 0);
+    stale.remove();
+    commands.get('⚙️ 设置')();
+    await delay(0);
+    assert.ok($('[data-fs-only]')[0].checked);
+    $('[data-fs-only]')[0].click();
+    await delay(0);
+    assert.equal(base.fluxSettings().only, false);
+    assert.equal(toolbarLabel($), '下载助手');
+    assert.equal(w.getComputedStyle($('[data-mode=aria2]')[0]).display, 'none');
+    assert.notEqual(w.getComputedStyle($('[data-mode=api]')[0]).display, 'none');
+    w.Swal.close();
+    await press(toolbar($));
+    assert.equal(calls.length, 0);
+    await open();
+    assert.equal($(single).length, 1);
+    assert.equal(calls.length, 0);
+});
+
+test('Quark FluxDown-only skips empty selections and folders, then recovers after a failed lookup', async t => {
+    const { $, items, base, calls, lookups, press } = onlyFixture(t);
+    items.length = 0;
+    await delay(0);
+    await press(toolbar($));
+    items.push({ ...file, file: false });
+    await press(toolbar($));
+    assert.deepEqual(lookups, []);
+    assert.equal(calls.length, 0);
+    items[0].file = true;
+    const post = base.post;
+    base.post = async () => ({ code: 31001 });
+    await press(toolbar($));
+    assert.equal(calls.some(req => req.method === 'POST'), false);
+    assert.equal($(single).length, 0);
+    base.post = post;
+    await press(toolbar($));
+    assert.deepEqual(lookups, [0]);
+    assert.equal(calls.filter(r => r.method === 'POST').length, 1);
+});
+
+test('Quark FluxDown-only keeps a failed row available for retry without sending its siblings', async t => {
+    const { $, items, press, base, calls, lookups } = onlyFixture(t);
+    addSecondFile(items);
+    await delay(0);
+    await press(toolbar($));
+    const second = '.item[data-index="1"] ' + single;
+    const post = base.post;
+    base.post = async () => ({ code: 31001 });
+    await press(second);
+    assert.equal(calls.some(req => req.method === 'POST'), false);
+    assert.equal($(single).length, 2);
+    assert.ok(!$(second)[0].disabled);
+    base.post = post;
+    await press(second);
+    assert.deepEqual(lookups, [1]);
+    assert.deepEqual(calls.filter(req => req.method === 'POST').map(req => JSON.parse(req.data).filename), [secondName]);
+});
+
+test('Quark FluxDown-only ignores a lookup returned after closing the list', async t => {
+    const { w, $, items, press, base, calls } = onlyFixture(t);
+    addSecondFile(items);
+    await delay(0);
+    await press(toolbar($));
+    const post = base.post;
+    let finish;
+    base.post = (...args) => new Promise(resolve => { finish = () => resolve(post(...args)); });
+    await press('.item[data-index="1"] ' + single);
+    w.Swal.close();
+    finish();
+    await delay(0);
+    assert.equal($(single).length, 0);
+    assert.equal(calls.some(req => req.method === 'POST'), false);
+});
+
+test('Quark FluxDown-only keeps mixed selections in the list and skips folders', async t => {
+    const { $, items, calls, lookups, press } = onlyFixture(t);
+    items.push({ file: false, file_name: '文件夹', fid: 'folder' });
+    await press(toolbar($));
+    assert.equal($(single).length, 1);
+    assert.equal($(all).length, 0);
+    assert.ok($('.item .name').text().includes(filename));
+    assert.ok(!$('.item .name').text().includes('文件夹'));
+    assert.deepEqual(lookups, []);
+    assert.equal(calls.length, 0);
+    await press(single);
+    assert.deepEqual(lookups, [0]);
+    assert.equal(calls.filter(req => req.method === 'POST').length, 1);
+});
+
+for (const [key, page] of [['$quark', 'pan.quark.cn/s/Example'], ['$uc', 'drive.uc.cn/s/Example']]) {
+    test(key + ' FluxDown-only share sends only the requested file with its own share token', async t => {
+        const { $, base, items, calls, lookups, press } = onlyFixture(t, key, page);
+        addSecondFile(items);
+        items.forEach(row => Object.assign(row, { share_fid_token: 'ticket-' + row.fid, stoken: 'share' }));
+        const post = base.post;
+        let params;
+        base.post = async (url, data) => {
+            params = data;
+            const response = await post(url, data);
+            if (key === '$uc') return response;
+            return { response, responseHeaders: { 'Set-Cookie': { __pugs: 'renewed-example' } } };
+        };
+        await press(toolbar($));
+        assert.equal($(single).length, 2);
+        assert.deepEqual(lookups, []);
+        await press('.item[data-index="1"] ' + single);
+        assert.deepEqual(lookups, [1]);
+        assert.deepEqual(Array.from(params.fids), ['b']);
+        assert.deepEqual(Array.from(params.fids_token), ['ticket-b']);
+        assert.equal(params.pwd_id, 'Example');
+        assert.equal(params.stoken, 'share');
+        const body = JSON.parse(calls.find(req => req.method === 'POST').data);
+        assert.equal(body.filename, secondName);
+        assert.equal(body.cookies, key === '$quark' ? '__pugs=renewed-example' : session);
+    });
+}
+
+test('FluxDown-only does not initiate downloads or saves on transfer-only Aliyun shares', async t => {
+    const { $, calls, lookups, press } = onlyFixture(t, '$aliyun', 'www.alipan.com/s/Example');
+    let saves = 0;
+    $('<button class="btn-save--test">保存</button>').appendTo('body').on('click', () => saves++);
+    assert.equal(toolbarLabel($), 'FluxDown下载');
+    await press(toolbar($));
+    assert.equal(saves, 0);
+    assert.equal($(single).length, 0);
+    assert.deepEqual(lookups, []);
+    assert.equal(calls.length, 0);
+    assert.match($('body').text(), /保存.*网盘/);
+});
+
+test('Quark FluxDown-only drops a direct request if the user navigates during lookup', async t => {
+    const { $, w, press, base, calls, lookups } = onlyFixture(t);
+    const post = base.post;
+    base.post = async (...args) => {
+        const response = await post(...args);
+        w.location.hash = '#/list/all/another-folder';
+        return response;
+    };
+    await press(toolbar($));
+    assert.deepEqual(lookups, [0]);
+    assert.equal(calls.some(req => req.method === 'POST'), false);
 });

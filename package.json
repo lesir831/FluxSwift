@@ -1,6 +1,6 @@
 {
   "name": "fluxswift",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "用 FluxDown 确认并下载网盘文件的用户脚本",
   "main": "FluxSwift.user.js",

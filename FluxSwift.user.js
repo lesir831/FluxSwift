@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name              FluxSwift
 // @namespace         https://github.com/lesir831/FluxSwift
-// @version           1.0.0
+// @version           1.1.0
 // @author            lesir831, hmjz100, 油小猴
 // @icon              data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTYiIGZpbGw9IiMxNzVjZDMiLz48cGF0aCBkPSJNMTUgMTdoMzVsLTYgOEgxNXptMCAxNGgxOGwtNiA4SDE1em0yMy0ydjEzbC02LTUtNCA1IDEzIDExIDEzLTExLTQtNS02IDVWMjl6IiBmaWxsPSIjZmZmIi8+PC9zdmc+
 // @description       支持九个网盘的 FluxDown 下载助手，在桌面端确认保存目录，按需显示其他下载器。
@@ -103,7 +103,7 @@
 // ==/UserScript==
 
 /**
- * FluxSwift 1.0.0 — modified 2026-12-20, AGPL-3.0-or-later.
+ * FluxSwift 1.1.0 — modified 2026-12-20, AGPL-3.0-or-later.
  * Fork of hmjz100/LinkSwift dev 4478b1c, based on 油小猴's 网盘直链下载助手.
  * FluxDown menu inspired by https://github.com/Jun081010/flux-cloud-extend
  * Native handoff uses the cross-platform local HTTP service.
@@ -121,7 +121,7 @@
 	const info = {
 		author: GM_info.script?.author,
 		name: GM_info.script?.name,
-		version: (GM_info.script?.version || "1.0.0"),
+		version: (GM_info.script?.version || "1.1.0"),
 		icon: GM_info.script?.icon,
 		mhandler: GM_info.scriptHandler,
 		mversion: GM_info.version,
@@ -2366,6 +2366,7 @@
 			const stored = base.getValue("fluxswift") || {};
 			const port = Number(stored.port);
 			return {
+				only: stored.only === true,
 				port: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 17800,
 				token: typeof stored.token === "string" ? stored.token : "",
 				visible: Object.fromEntries(Object.keys(base.fluxMenus).map(key => [key, stored.visible?.[key] !== false]))
@@ -2377,16 +2378,58 @@
 			bitcomet: "比特彗星", abdm: "ABDM", idm: "IDM（API 内）"
 		},
 
+		// 只接管脚本创建的工具栏。临时移出原菜单，关闭模式时恢复原节点和站点样式。
+		toolbars: new WeakMap(),
+		toolbar($button) {
+			const root = $button[0];
+			if (!base.toolbars.has(root)) {
+				const menu = root.querySelector(".pl-dropdown-menu, .menu");
+				if (!menu) return $button;
+				const walker = document.createTreeWalker(root, 4); // SHOW_TEXT
+				let label;
+				while ((label = walker.nextNode())) {
+					if (/下载助手|网盘助手/.test(label.data)) break;
+				}
+				if (!label) return $button;
+				base.toolbars.set(root, {
+					menu, label, original: label.data, marker: document.createComment("FluxSwift"),
+					direct: !!menu.querySelector('[data-mode="fluxdown"]'),
+					keyboard: !root.matches("button") && !root.querySelector("button")
+				});
+			}
+			base.setToolbarMode(root, base.fluxSettings().only);
+			return $button;
+		},
+		setToolbarMode(root, only) {
+			const bar = base.toolbars.get(root);
+			if (!bar || bar.only === only) return;
+			bar.only = only;
+			root.classList.toggle("fs-only", only);
+			const { label, menu, original, marker, keyboard } = bar;
+			if (only) {
+				root.classList.remove("button-open");
+				menu.replaceWith(marker);
+				label.data = original.replace(/下载助手|网盘助手/, "FluxDown下载");
+				if (keyboard) $(root).attr({ role: "button", tabindex: 0 });
+			} else if (marker.parentNode) {
+				label.data = original;
+				marker.replaceWith(menu);
+				if (keyboard) $(root).removeAttr("role tabindex");
+			}
+		},
+
 		// 网盘会异步重建菜单，使用同一份样式控制当前和后续挂载的入口。
 		applyFluxVisibility() {
-			const { visible } = base.fluxSettings();
-			const hide = [];
+			const { visible, only } = base.fluxSettings();
+			base.toolbarOnly = only;
+			document.querySelectorAll(".pl-button").forEach(root => base.setToolbarMode(root, only));
+			const hide = only ? [".fs-settings .fs-menus", ".fs-choices", ".fs-choices + p"] : [];
 			for (const [key, shown] of Object.entries(visible)) {
 				if (shown && !(key === "idm" && !visible.api)) continue;
 				hide.push(`.pl-button-mode[data-mode="${key}"]`, `.fs-other-tools > .${key}`);
 				if (key === "idm") hide.push(`.${mount}.btn[type="idm"]`, `.${mount}.btn[type="sendto.idm"]`);
 			}
-			if (!(visible.api && visible.idm) && !visible.curl && !visible.aria2 && !visible.bitcomet && !visible.abdm) {
+			if (only || (!(visible.api && visible.idm) && !visible.curl && !visible.aria2 && !visible.bitcomet && !visible.abdm)) {
 				hide.push(".fs-other-tools");
 			}
 			base.addStyle(`${mount}-flux-visibility`, "style", hide.length ? hide.join(",\n") + "{display:none!important}" : "", "head");
@@ -2397,7 +2440,13 @@
 			const token = panel.querySelector("[data-fs-token]");
 			const clear = panel.querySelector("[data-fs-clear]");
 			const status = panel.querySelector("[role=status]");
+			const only = panel.querySelector("[data-fs-only]");
 			const choices = panel.querySelectorAll("[data-fs-toggle]");
+			only.checked = base.fluxSettings().only;
+			only.addEventListener("change", () => {
+				base.setValue("fluxswift", { ...base.fluxSettings(), only: only.checked });
+				base.applyFluxVisibility();
+			});
 			const update = () => {
 				const settings = base.fluxSettings();
 				port.value = String(settings.port);
@@ -2454,8 +2503,14 @@
 		 * @see {@link https://www.youxiaohou.com/zh-cn/motrix.html#使用指南 RPC 配置说明}、 {@link https://www.youxiaohou.com/zh-cn/curl.html cURL 使用教程}
 		 */
 		showSetting(target) {
+			if (target && base.fluxSettings().only) return;
 			const setting = $(`<div>
 				<section class="fs-settings">
+					<label class="fs-mode">
+						<input type="checkbox" data-fs-only>
+						<strong>仅 FluxDown 下载模式</strong>
+					</label>
+					<p>单选直接唤起下载，多选按需获取链接。开启后仅可通过油猴 → FluxSwift → ⚙️ 设置返回此页。</p>
 					<strong>本机 FluxDown</strong>
 					<p>启用 FluxDown 的「浏览器脚本接管」，关闭「免打扰下载」，即可在下载前选择保存目录。</p>
 					<div class="fs-connection">
@@ -2470,7 +2525,7 @@
 					</div>
 					<div class="fs-inline fs-menus">
 						<strong>下载菜单</strong>
-						<button type="button" data-fs-preset="only">仅显示 FluxDown</button>
+						<button type="button" data-fs-preset="only">隐藏其他下载器</button>
 						<button type="button" data-fs-preset="all">全部显示</button>
 					</div>
 					<div class="fs-choices">
@@ -2513,7 +2568,7 @@
 				allowOutsideClick: false,
 				showCloseButton: true,
 				showConfirmButton: false,
-				footer: config.base.dom.footer,
+				footer: `<p>${config.base.dom.footer}</p>`,
 				didOpen: (toast) => {
 					const element = $(toast);
 					if (target?.data?.("back-to-downloads")) {
@@ -2927,8 +2982,8 @@
 		async showUpdate() {
 			await Swal.fire({
 				...temp.swalDefault, title: `FluxSwift ${info.version}`,
-				html: "<p>九个网盘可通过「FluxDown 下载」选择文件并交给本机下载器。请关闭 FluxDown 的「免打扰下载」以便选择目录。</p><p>在助手设置中可隐藏其他菜单并调整本机端口。</p>",
-				footer: config.base.dom.footer, showCloseButton: true
+				html: "<p>新增「仅 FluxDown 下载模式」。单选直接唤起 FluxDown，多选时点击哪一项才获取哪一项的链接。</p><p>可在油猴 → FluxSwift → ⚙️ 设置中开启或关闭。</p>",
+				footer: `<p>${config.base.dom.footer}</p>`, showCloseButton: true
 			});
 		},
 
@@ -3102,6 +3157,7 @@
 		 */
 		addPageListener() {
 			$doc.on("click", `.${mount}[action="settings"][type]`, async (e) => {
+				if (base.fluxSettings().only) return;
 				e.preventDefault();
 				const target = $(e.currentTarget);
 				const type = target.attr("type");
@@ -3233,18 +3289,23 @@
 				}
 			});
 			$doc.on("click", ".listener-open-setting", (e) => {
+				if (base.fluxSettings().only) return;
 				base.showSetting(e);
 			});
 			$doc.on("click", ".listener-open-idm-setting", (e) => {
+				if (base.fluxSettings().only) return;
 				base.showIDMSetting(e);
 			});
 			$doc.on("click", ".listener-open-aria2-setting", (e) => {
+				if (base.fluxSettings().only) return;
 				base.showAria2Setting(e);
 			});
 			$doc.on("click", ".listener-open-bitcomet-setting", (e) => {
+				if (base.fluxSettings().only) return;
 				base.showBitcometSetting(e);
 			});
 			$doc.on("click", ".listener-open-abdm-setting", (e) => {
+				if (base.fluxSettings().only) return;
 				base.showABDMSetting(e);
 			});
 			$doc.on("click", ".listener-open-updatelog", () => {
@@ -3286,7 +3347,14 @@
 				list.custom[e.currentTarget.dataset.type] = e.currentTarget.checked;
 				base.setValue("setting_ui_theme", list);
 			});
+			$doc.on("click keydown", ".pl-button.fs-only", (e) => {
+				if (e.type === "keydown" && (!e.currentTarget.matches('[role="button"]') || !["Enter", " "].includes(e.key))) return;
+				e.preventDefault();
+				e.stopPropagation();
+				if (e.originalEvent?.isTrusted && !e.originalEvent.repeat) download.quickFlux(e.currentTarget);
+			});
 			$doc.on("click", ".pl-button-mode", async (e) => {
+				if (base.fluxSettings().only) return;
 				temp.mode = e.currentTarget.dataset.mode;
 				if (!temp.mode) return;
 				if (!base.isType(temp.main?.getLink).includes("function")) return;
@@ -3786,7 +3854,12 @@ body.swal2-shown:not(.swal2-no-backdrop, .swal2-toast-shown) ::-webkit-scrollbar
 .fs-menus strong {margin-right:auto}
 .fs-choices {display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:6px}
 .fs-choices label {display:flex;align-items:center;gap:7px;cursor:pointer;background:var(--pl-c-15);padding:8px 10px;border-radius:7px}
-.fs-choices input[type=checkbox] {appearance:auto;width:16px;height:16px;margin:0;accent-color:var(--pl-c);cursor:pointer}
+.fs-settings .fs-mode {display:flex;align-items:center;gap:9px;cursor:pointer}
+.fs-settings .fs-mode + p {margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid #8884}
+.pl-button.fs-only, .pl-button.fs-only button, .pl-button.fs-only .text {white-space:nowrap;min-width:max-content;cursor:pointer}
+.pl-button.fs-only .anticon-caret-down {display:none}
+.pl-button.fs-only[aria-busy], .pl-button.fs-only[aria-busy] button {cursor:progress;opacity:.8}
+.fs-mode input[type=checkbox], .fs-choices input[type=checkbox] {appearance:auto;width:16px;height:16px;margin:0;accent-color:var(--pl-c);cursor:pointer}
 .fs-other-tools summary {cursor:pointer;border-top:1px solid #8884;padding-top:12px}
 .fs-other-tools .curl {font-size:13px}
 
@@ -4425,8 +4498,8 @@ button.downloadSubtitle:disabled {
 	// 下载函数
 	const download = {
 		// 复用每个网盘的取链逻辑。不从页面 data-* 属性读取要交给下载器的地址或凭据。
-		fluxPayload(index) {
-			const state = this.state(index);
+		fluxPayload(index, configs) {
+			const state = this.state(index, configs);
 			if (!state) throw new Error("请重新获取链接");
 			const { files, get, headers } = state;
 			const file = files[index];
@@ -4499,6 +4572,70 @@ button.downloadSubtitle:disabled {
 			});
 		},
 
+		// 列表只保留选中时的文件信息，点击某一行才向网盘请求该文件的直链。
+		async resolveFluxFile(selection, index) {
+			const [files, { provider, isCurrent }] = selection;
+			const file = files[index];
+			if (!file || !isCurrent()) throw new Error("页面已变更，请重新选择文件");
+			const result = await provider.getLink([file]);
+			if (!isCurrent()) throw new Error("页面已变更，请重新选择文件");
+			if (result?.[0]?.length !== 1) throw new Error("获取链接失败，请重试");
+			const resolved = result[0][0];
+			if (file.fid && resolved.fid && file.fid !== resolved.fid) throw new Error("返回的文件不匹配，请重新选择");
+			return this.fluxPayload(0, result);
+		},
+
+		async quickFlux(root) {
+			const bar = base.toolbars.get(root);
+			if (!bar?.only || bar.busy || !base.fluxSettings().only) return;
+			const provider = temp.main;
+			const page = temp.page;
+			const href = location.href;
+			if (!bar.direct) {
+				return message.info(page === "share" ? "请先保存到自己的网盘，再选择文件下载" : "请进入个人网盘后选择文件下载");
+			}
+			if (provider === $aliyun && document.querySelector(config.$aliyun.mount.grid)) {
+				return message.info("请先切换到列表视图，再选择文件下载");
+			}
+			bar.busy = true;
+			root.setAttribute("aria-busy", "true");
+			const isCurrent = () => location.href === href && temp.main === provider &&
+				temp.page === page && base.fluxSettings().only;
+			const active = () => root.isConnected && bar.only && isCurrent();
+			try {
+				const selected = await provider.getSelectedList();
+				if (!active()) return;
+				if (!selected?.length) throw new Error("请先勾选要下载的文件");
+				const get = provider.selectionFields;
+				const files = selected.filter(file => !get.dir(file));
+				if (!files.length) throw new Error("请打开文件夹后选择文件");
+				const selection = [this.copySelection(files), { get, provider, isCurrent }];
+				temp.mode = "fluxdown";
+				if (selected.length > 1) {
+					temp.files = selection;
+					const note = files.length < selected.length ? "已跳过文件夹。" : "";
+					base.showMainDialog(config.base.dom.method.fluxdown.title, this.generateDOM(),
+						`<p>${note}点击「获取并下载」后，在 FluxDown 中确认保存目录。</p>`);
+					return;
+				}
+				const payload = await this.resolveFluxFile(selection, 0);
+				if (!active()) return;
+				const settings = base.fluxSettings();
+				await this.fluxRequest(settings);
+				if (active()) await this.fluxRequest(settings, payload);
+			} catch (err) {
+				if (active()) message.error(base.escapeHTML(this.fluxError(err)));
+			} finally {
+				bar.busy = false;
+				root.removeAttribute("aria-busy");
+			}
+		},
+
+		fluxError(err) {
+			const text = String(err?.message || "").replace(/<br\s*\/?>/gi, " ").trim();
+			return !text || /https?:\/\/|access_token|cookie/i.test(text) ? "获取链接或推送失败，请重试" : text;
+		},
+
 		async sendFlux(target, all) {
 			const panel = target.closest(".pl-popup");
 			if (!panel.length || panel.data("sending")) return;
@@ -4518,14 +4655,19 @@ button.downloadSubtitle:disabled {
 				for (const button of pending) {
 					if (!button.isConnected || temp.files !== selection) break;
 					current = $(button);
-					current.removeClass("danger").text("正在推送…");
-					const payload = download.fluxPayload(Number(current.closest(".item").attr("data-index")));
+					const index = Number(current.closest(".item").attr("data-index"));
+					current.removeClass("danger").text("正在获取链接…");
+					const payload = selection[1].provider
+						? await this.resolveFluxFile(selection, index)
+						: this.fluxPayload(index, selection);
+					if (!button.isConnected || temp.files !== selection) break;
+					current.text("正在推送…");
 					await download.fluxRequest(settings, payload);
 					current.data("sent", true).addClass("success").text("已推送至 FluxDown")
 						.attr("title", "如已取消，可关闭弹窗后重新获取链接");
 				}
 			} catch (err) {
-				current.addClass("danger").text(err.message || "推送失败，请重试");
+				current.addClass("danger").text(this.fluxError(err));
 			} finally {
 				panel.removeData("sending");
 				rows.each((_, el) => { el.disabled = !!$(el).data("sent"); });
@@ -4536,9 +4678,18 @@ button.downloadSubtitle:disabled {
 		},
 
 
-		state(index) {
+		// 按行取链时只修改文件副本，不重新读取页面选区或替换当前列表。
+		copySelection(selection) {
+			return Array.isArray(selection) ? selection.map(file => ({ ...file })) : null;
+		},
+		finishLinks(selection, result) {
+			if (Array.isArray(selection)) return result;
+			temp.files = result;
+			const method = config.base.dom.method[temp.mode];
+			base.showMainDialog(method.title, download.generateDOM(), method.footer);
+		},
+		state(index, configs = temp.files) {
 			index = Number(index);
-			const configs = temp.files;
 			if (isNaN(index) || base.isType(configs) !== "array" || configs?.length !== 2) return false;
 			const files = (Array.isArray(configs[0]) ? configs[0] : []);
 			if (!files.length || !files?.[index]) return false;
@@ -4819,10 +4970,10 @@ button.downloadSubtitle:disabled {
 				if (get.dir(v)) return;
 				const name = base.escapeHTML(get.name(v));
 				const size = get.size(v);
-				const link = get.link(v);
+				const link = state.provider ? null : get.link(v);
 				if (temp.mode === "fluxdown") {
-					const action = typeof link === "string" && /^https?:\/\//i.test(link)
-						? `<button action="sendto" type="fluxdown" class="link ${mount} btn flux mini"><svg class="pl-icon"><use xlink:href="#pl-icon-fa-cloud-arrow-up"/></svg>推送至 FluxDown</button>`
+					const action = state.provider || (typeof link === "string" && /^https?:\/\//i.test(link))
+						? `<button action="sendto" type="fluxdown" class="link ${mount} btn flux mini"><svg class="pl-icon"><use xlink:href="#pl-icon-fa-cloud-arrow-up"/></svg>${state.provider ? "获取并下载" : "推送至 FluxDown"}</button>`
 						: '<span class="message">无法获取直链，请重新选择文件</span>';
 					content.find(`.${mount}.main`).append(`<div class="item fs-file" data-index="${i}">
 						<div class="name ${mount} tip"><div class="name">${name}</div><div class="size">${base.sizeFormat(size)}</div></div>
@@ -5358,6 +5509,7 @@ button.downloadSubtitle:disabled {
 		},
 		addPageListener() {
 			$doc.on("mouseenter mouseleave click", ".pl-button.g-dropdown-button", (e) => {
+				if (e.currentTarget.classList.contains("fs-only")) return;
 				if (e.type === "mouseleave") {
 					$(e.currentTarget).removeClass("button-open");
 				} else {
@@ -5797,7 +5949,7 @@ button.downloadSubtitle:disabled {
 						<div class="g-button-menu pl-button-mode listener-open-updatelog"><svg class="pl-icon"><use xlink:href="#pl-icon-fa-newspaper"/></svg><span>更新日志</span></div>
 					</div>
 				</div>`);
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			// 新版主页
 			base.waitForKeyElements(config.$baidu.mount.main, (element) => {
@@ -5822,7 +5974,7 @@ button.downloadSubtitle:disabled {
 						</ul>
 					</div>
 				</div>`);
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			// 青春版主页
 			base.waitForKeyElements(config.$baidu.mount.main, (element) => {
@@ -5841,7 +5993,7 @@ button.downloadSubtitle:disabled {
 						</ul>
 					</div>
 				</div>`);
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			// 旧版分享
 			base.waitForKeyElements(config.$baidu.mount.share, (element) => {
@@ -5865,7 +6017,7 @@ button.downloadSubtitle:disabled {
 						<li class="sub cursor-p pl-button-mode listener-open-updatelog"><svg class="pl-icon"><use xlink:href="#pl-icon-fa-newspaper"/></svg><span>更新日志</span></li>
 					</ul>
 				</a>`);
-				element.after($button);
+				element.after(base.toolbar($button));
 			});
 			// 新版分享
 			base.waitForKeyElements(config.$baidu.mount.share_v2, (element) => {
@@ -5895,7 +6047,7 @@ button.downloadSubtitle:disabled {
 						if (attr?.name?.startsWith?.("data-v-")) $button.find(".wp-base-button__content").attr(attr.name, "");
 					});
 				}, true);
-				element.append($button);
+				element.append(base.toolbar($button));
 			});
 		},
 		addInitButton() {
@@ -6011,7 +6163,7 @@ button.downloadSubtitle:disabled {
 				});
 
 				proc += res.list.length;
-				$doc.find(".swal2-html-container").html(`已获取 ${proc} / ${items.length} 个地址`);
+				$doc.find(".loading-popup .swal2-html-container").html(`已获取 ${proc} / ${items.length} 个地址`);
 
 				// 批次间休息
 				if (i + size < pending.length) await base.sleep(1000);
@@ -6078,7 +6230,7 @@ button.downloadSubtitle:disabled {
 					if (item.dlink?.startsWith?.("http")) temp.glinks.push({ "id": item.fs_id, "expires": (Date.now() + 4 * 60 * 60 * 1000), "data": res.list[0] });
 				};
 				proc++
-				$doc.find(".swal2-html-container").html(`已获取 ${proc} / ${items.length} 个地址`);
+				$doc.find(".loading-popup .swal2-html-container").html(`已获取 ${proc} / ${items.length} 个地址`);
 
 				// 批次间休息
 				if (proc < pending.length) await base.sleep(1000);
@@ -6114,7 +6266,12 @@ button.downloadSubtitle:disabled {
 			};
 			return await get(dirs);
 		},
-		async getLink() {
+		selectionFields: {
+			dir: v => v.isdir === 1,
+			name: v => (v.server_filename || v.filename),
+			size: v => v.size,
+		},
+		async getLink(selection) {
 			let token = base.getValue("baidu_access_token") || await this.getToken().catch(e => {
 				if (e instanceof Error) throw e;
 				throw new Error(e?.message || base.toString(e) || "[百度网盘] 获取令牌失败", { cause: e });
@@ -6122,6 +6279,10 @@ button.downloadSubtitle:disabled {
 
 			// 回退授权
 			if (!token) {
+				if (Array.isArray(selection)) {
+					GM_openInTab(config.$baidu.api.getAccessToken, { active: true, insert: true, setParent: true });
+					throw new Error("请在新标签页中完成百度网盘授权后重试");
+				}
 				message.info("提示：<br/>稍后请在新标签页中授权助手哦~");
 				base.delValue("baidu_access_token");
 				await base.sleep(3300);
@@ -6142,7 +6303,7 @@ button.downloadSubtitle:disabled {
 			}
 
 			// 获取选择的文件列表
-			const selects = await this.getSelectedList();
+			const selects = download.copySelection(selection) ?? await this.getSelectedList();
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 
 			$doc.find(".loading-popup .loading-title").html(`地址获取中`);
@@ -6150,6 +6311,7 @@ button.downloadSubtitle:disabled {
 
 			let files = selects.filter(f => !f.isdir);
 			const dirs = selects.filter(f => f.isdir);
+			if (Array.isArray(selection) && dirs.length) throw new Error("请打开文件夹后再选择文件");
 			if (temp.page === "home" || temp.page === "main") {
 				if (dirs.length > 0) files = files.concat(await this.getFilesList(dirs, token, files.length));
 				if (!files.length) throw new Error("提示：<br/>文件夹是空的哦~");
@@ -6177,11 +6339,9 @@ button.downloadSubtitle:disabled {
 				throw new Error("提示：<br/>页面错误~");
 			}
 
-			temp.files = [files, {
+			return download.finishLinks(selection, [files, {
 				get: {
-					dir: v => v.isdir === 1,
-					name: v => (v.server_filename || v.filename),
-					size: v => v.size,
+					...this.selectionFields,
 					link: v => {
 						if (!v.dlink || !v.dlink.startsWith("http")) return v.dlink;
 						const url = new URL(v.dlink);
@@ -6201,8 +6361,7 @@ button.downloadSubtitle:disabled {
 						}
 					}
 				}
-			}];
-			base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+			}]);
 		},
 		async getSelectedList() {
 			try {
@@ -6508,7 +6667,7 @@ button.downloadSubtitle:disabled {
 						<li class="pl-button-mode listener-open-updatelog"><svg class="pl-icon"><use xlink:href="#pl-icon-fa-newspaper"/></svg><span>更新日志</span></li>
 					</ul>
 				</div>`);
-				element.append($button);
+				element.append(base.toolbar($button));
 			});
 			base.waitForKeyElements(config.$aliyun.mount.share, (element) => {
 				temp.page = temp.main.detectPage();
@@ -6523,7 +6682,7 @@ button.downloadSubtitle:disabled {
 					</ul>
 				</div>`);
 				$button.css({ "margin-right": "10px", "height": "36px", "width": "auto", "padding": "1px 30px" });
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 		},
 		addInitButton() {
@@ -6542,9 +6701,14 @@ button.downloadSubtitle:disabled {
 				element.prepend($button);
 			});
 		},
-		async getLink() {
+		selectionFields: {
+			dir: v => v.type === "folder",
+			name: v => v.name,
+			size: v => v.size,
+		},
+		async getLink(selection) {
 			const reactDomGrid = document.querySelector(config.$aliyun.mount.grid);
-			if (reactDomGrid) {
+			if (!Array.isArray(selection) && reactDomGrid) {
 				const dialog = await Swal.fire({
 					...temp.swalDefault,
 					title: "提示",
@@ -6563,7 +6727,7 @@ button.downloadSubtitle:disabled {
 			}
 
 			// 获取选择的文件列表
-			let selects = this.getSelectedList();
+			let selects = download.copySelection(selection) ?? this.getSelectedList();
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 			if (selects.every(item => item.type !== "file")) throw new Error("提示：<br/>请打开文件夹后再勾选文件~");
 
@@ -6574,6 +6738,7 @@ button.downloadSubtitle:disabled {
 				selects = selects.filter(item => item.type === "file");
 				const token = base.getStorage("token");
 				if (!token || !token.token_type || !token.access_token) {
+					if (Array.isArray(selection)) throw new Error("请先登录阿里云盘");
 					return message.error("提示：<br/>请先登录网盘~");
 				}
 				selects = await this.getFilesUrl(selects, `${token.token_type} ${token.access_token}`).catch(e => {
@@ -6584,11 +6749,9 @@ button.downloadSubtitle:disabled {
 				throw new Error("提示：<br/>页面错误~");
 			}
 
-			temp.files = [selects, {
+			return download.finishLinks(selection, [selects, {
 				get: {
-					dir: v => v.type === "folder",
-					name: v => v.name,
-					size: v => v.size,
+					...this.selectionFields,
 					link: v => (v.downloadUrl || v.url),
 				},
 				headers: {},
@@ -6603,8 +6766,7 @@ button.downloadSubtitle:disabled {
 						}
 					}
 				}
-			}];
-			base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+			}]);
 		},
 		async getFilesUrl(items, token) {
 			if (base.isType(items) !== "array") return [];
@@ -6650,7 +6812,7 @@ button.downloadSubtitle:disabled {
 					});
 
 					proc++;
-					$doc.find(".swal2-html-container").html(`已获取 ${proc} / ${pending.length} 个地址`);
+					$doc.find(".loading-popup .swal2-html-container").html(`已获取 ${proc} / ${pending.length} 个地址`);
 				}));
 
 				// 批次间休息
@@ -6783,7 +6945,7 @@ button.downloadSubtitle:disabled {
 						<li class="pl-button-mode listener-open-updatelog"><svg class="pl-icon"><use xlink:href="#pl-icon-fa-newspaper"/></svg><span>更新日志</span></li>
 					</ul>
 				</div>`);
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			base.waitForKeyElements(config.$mcloud.mount.share, (element) => {
 				temp.page = temp.main.detectPage();
@@ -6797,7 +6959,7 @@ button.downloadSubtitle:disabled {
 						<li class="pl-button-mode listener-open-updatelog"><svg class="pl-icon"><use xlink:href="#pl-icon-fa-newspaper"/></svg><span>更新日志</span></li>
 					</ul>
 				</div>`);
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 		},
 		addInitButton() {
@@ -6912,8 +7074,13 @@ button.downloadSubtitle:disabled {
 				}
 			}
 		},
-		async getLink() {
-			let selects = this.getSelectedList();
+		selectionFields: {
+			dir: v => (v.dirEtag || v.caName),
+			name: v => (v.contentName || v.coName),
+			size: v => (v.contentSize || v.coSize),
+		},
+		async getLink(selection) {
+			let selects = download.copySelection(selection) ?? this.getSelectedList();
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 			if (selects.every(item => !item.contentID && !item.contentName)) throw new Error("提示：<br/>请打开文件夹后再勾选文件~");
 			if (temp.page === "home") {
@@ -6939,16 +7106,14 @@ button.downloadSubtitle:disabled {
 						throw new Error(e?.message || base.toString(e) || "[中国移动云盘] 获取下载地址失败", { cause: e });
 					});
 					res.forEach(val => (selects[val.index].downloadUrl = val.downloadUrl));
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
 			} else {
 				throw new Error("提示：<br/>页面错误~");
 			}
-			temp.files = [selects, {
+			return download.finishLinks(selection, [selects, {
 				get: {
-					dir: v => (v.dirEtag || v.caName),
-					name: v => (v.contentName || v.coName),
-					size: v => (v.contentSize || v.coSize),
+					...this.selectionFields,
 					link: v => v.downloadUrl,
 				},
 				headers: {},
@@ -6963,8 +7128,7 @@ button.downloadSubtitle:disabled {
 						}
 					}
 				}
-			}];
-			base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+			}]);
 		},
 		getSelectedList() {
 			try {
@@ -7060,14 +7224,14 @@ button.downloadSubtitle:disabled {
 				temp.page = temp.main.detectPage();
 				if ($(".pl-button").length > 0 || !temp.page || temp.page !== "home") return;
 				$button.find(".pl-dropdown-menu").css({ "top": "28px" });
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			base.waitForKeyElements(config.$tcloud.mount.share, (element) => {
 				temp.page = temp.main.detectPage();
 				if ($(".pl-button").length > 0 || !temp.page || temp.page !== "share") return;
 				$button.css({ "height": "28px", "border-radius": "15px" });
 				$button.find(".pl-dropdown-menu").css({ "top": "25px" });
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 		},
 		addInitButton() {
@@ -7127,8 +7291,13 @@ button.downloadSubtitle:disabled {
 				return { index, downloadUrl: "获取下载地址失败，刷新后再试试吧~" + (res.res_code ? res.res_code : "") };
 			}
 		},
-		async getLink() {
-			let selects = this.getSelectedList();
+		selectionFields: {
+			dir: v => v.isFolder,
+			name: v => v.fileName,
+			size: v => v.size,
+		},
+		async getLink(selection) {
+			let selects = download.copySelection(selection) ?? this.getSelectedList();
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 			if (selects.every(item => item.isFolder)) throw new Error("提示：<br/>请打开文件夹后再勾选文件~");
 			selects = selects.filter(item => !item.isFolder)
@@ -7166,13 +7335,11 @@ button.downloadSubtitle:disabled {
 				res.forEach(val => {
 					selects[val.index].downloadUrl = val.downloadUrl;
 				});
-				await base.sleep(1000);
+				if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 			}
-			temp.files = [selects, {
+			return download.finishLinks(selection, [selects, {
 				get: {
-					dir: v => v.isFolder,
-					name: v => v.fileName,
-					size: v => v.size,
+					...this.selectionFields,
 					link: v => v.downloadUrl,
 				},
 				headers: {},
@@ -7187,8 +7354,7 @@ button.downloadSubtitle:disabled {
 						}
 					}
 				}
-			}];
-			base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+			}]);
 		},
 		getSelectedList() {
 			try {
@@ -7269,7 +7435,7 @@ button.downloadSubtitle:disabled {
 						<li class="pl-button-mode listener-open-updatelog"><svg class="pl-icon"><use xlink:href="#pl-icon-fa-newspaper"/></svg><span>更新日志</span></li>
 					</ul>
 				</div>`);
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			base.waitForKeyElements(config.$xunlei.mount.share, (element) => {
 				temp.page = temp.main.detectPage();
@@ -7283,7 +7449,7 @@ button.downloadSubtitle:disabled {
 						<li class="pl-button-mode listener-open-updatelog"><svg class="pl-icon"><use xlink:href="#pl-icon-fa-newspaper"/></svg><span>更新日志</span></li>
 					</ul>
 				</button>`);
-				element.append($button);
+				element.append(base.toolbar($button));
 			});
 		},
 		addInitButton() {
@@ -7488,8 +7654,13 @@ button.downloadSubtitle:disabled {
 				};
 			}
 		},
-		async getLink() {
-			const selects = this.getSelectedList();
+		selectionFields: {
+			dir: v => v.kind === "drive#folder",
+			name: v => v.name,
+			size: v => v.size,
+		},
+		async getLink(selection) {
+			const selects = download.copySelection(selection) ?? this.getSelectedList();
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 			if (selects.every(item => item.kind !== "drive#file")) throw new Error("提示：<br/>请打开文件夹后再勾选文件~");
 			if (temp.page === "home") {
@@ -7516,16 +7687,14 @@ button.downloadSubtitle:disabled {
 					res.forEach(val => {
 						selects[val.index].downloadUrl = val.downloadUrl;
 					});
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
 			} else {
 				throw new Error("提示：<br/>页面错误~");
 			}
-			temp.files = [selects, {
+			return download.finishLinks(selection, [selects, {
 				get: {
-					dir: v => v.kind === "drive#folder",
-					name: v => v.name,
-					size: v => v.size,
+					...this.selectionFields,
 					link: v => v.downloadUrl,
 					morror: v => base.getMirrorList(v, config.$xunlei.api.mirror),
 				},
@@ -7541,8 +7710,7 @@ button.downloadSubtitle:disabled {
 						}
 					}
 				}
-			}];
-			base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+			}]);
 		},
 		getSelectedList() {
 			try {
@@ -7615,7 +7783,7 @@ button.downloadSubtitle:disabled {
 				if ($(".pl-button").length > 0 || !temp.page || temp.page !== "home") return;
 				$button.addClass([...document.querySelector(`[class*="ant-btn css-"]`).className.match(/css-[a-z0-9]+ css-var-[a-z0-9_]+/g) || []].join(' '));
 				$button.find(".pl-dropdown-menu").css({ "top": "34px" });
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			base.waitForKeyElements(config.$guangya.mount.share, (element) => {
 				temp.page = temp.main.detectPage();
@@ -7623,7 +7791,7 @@ button.downloadSubtitle:disabled {
 				$button.addClass([...document.querySelector(`[class*="ant-btn css-"]`).className.match(/css-[a-z0-9]+ css-var-[a-z0-9_]+/g) || []].join(' '));
 				$button.addClass("ant-btn-lg");
 				$button.find(".pl-dropdown-menu").addClass("reverse").css({ "bottom": "46px" });
-				element.append($button);
+				element.append(base.toolbar($button));
 			});
 		},
 		addInitButton() {
@@ -7721,8 +7889,13 @@ button.downloadSubtitle:disabled {
 				throw new Error("提示：<br/>请先登录网盘后再刷新页面呢~");
 			}
 		},
-		async getLink() {
-			const selects = await this.getSelectedList().catch(() => []);
+		selectionFields: {
+			dir: v => v.resType == 2,
+			name: v => v.fileName,
+			size: v => v.fileSize,
+		},
+		async getLink(selection) {
+			const selects = download.copySelection(selection) ?? await this.getSelectedList().catch(() => []);
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 			if (selects.every(item => item.resType == 2)) throw new Error("提示：<br/>请打开文件夹后再勾选文件~");
 			if (temp.page === "home") {
@@ -7750,7 +7923,7 @@ button.downloadSubtitle:disabled {
 					res.forEach(val => {
 						selects[val.index].downloadUrl = val.downloadUrl;
 					});
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
 			} else if (temp.page === "share") {
 				const token = this.getToken();
@@ -7781,16 +7954,14 @@ button.downloadSubtitle:disabled {
 					res.forEach(val => {
 						selects[val.index].downloadUrl = val.downloadUrl;
 					});
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
 			} else {
 				throw new Error("提示：<br/>页面错误~");
 			}
-			temp.files = [selects, {
+			return download.finishLinks(selection, [selects, {
 				get: {
-					dir: v => v.resType == 2,
-					name: v => v.fileName,
-					size: v => v.fileSize,
+					...this.selectionFields,
 					link: v => v.downloadUrl,
 				},
 				headers: {
@@ -7807,8 +7978,7 @@ button.downloadSubtitle:disabled {
 						}
 					}
 				}
-			}];
-			base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+			}]);
 		},
 		async getSelectedList() {
 			try {
@@ -7951,7 +8121,7 @@ button.downloadSubtitle:disabled {
 					</div>
 				</div>`);
 				$button.css({ "margin-right": "16px" });
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			base.waitForKeyElements(config.$quark.mount.share, (element) => {
 				temp.page = temp.main.detectPage();
@@ -7971,7 +8141,7 @@ button.downloadSubtitle:disabled {
 					</ul>
 				</button>`);
 				$button.css({ "height": "36px", "margin-left": "16px", "border-radius": "6px", "display": "inline-block" });
-				element.append($button);
+				element.append(base.toolbar($button));
 			});
 		},
 		addInitButton() {
@@ -8016,8 +8186,13 @@ button.downloadSubtitle:disabled {
 			base.setValue("quark_social_token", res.data);
 			return res?.data?.token || "";
 		},
-		async getLink() {
-			let selects = this.getSelectedList();
+		selectionFields: {
+			dir: v => v.file === false,
+			name: v => v.file_name,
+			size: v => v.size,
+		},
+		async getLink(selection) {
+			let selects = download.copySelection(selection) ?? this.getSelectedList();
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 			if (selects.every(item => !item.file)) throw new Error("提示：<br/>请打开文件夹后再勾选文件~");
 			if (temp.page === "home") {
@@ -8057,13 +8232,11 @@ button.downloadSubtitle:disabled {
 					$doc.find(".loading-popup .loading-title").html(`地址获取中`);
 					$doc.find(".loading-popup .swal2-html-container").html(`<div>已获取 ${proc} / ${selects.length} 个地址~</div>`);
 					// 请求间隔节流
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
-				temp.files = [data, {
+				return download.finishLinks(selection, [data, {
 					get: {
-						dir: v => v.file === false,
-						name: v => v.file_name,
-						size: v => v.size,
+						...this.selectionFields,
 						link: v => v.download_url,
 					},
 					headers: { "User-Agent": config.$quark.api.ua.main, "Cookie": String(document.cookie) },
@@ -8079,8 +8252,7 @@ button.downloadSubtitle:disabled {
 							}
 						}
 					}
-				}];
-				base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+				}]);
 			} else if (temp.page === "share") {
 				const pwd_id = unsafeWindow.factStat?.ut?.baseParams?.pwd_id || // fast
 					unsafeWindow.factStat?.wa?.customStatParams?.pwd_id || // drive
@@ -8128,13 +8300,11 @@ button.downloadSubtitle:disabled {
 					$doc.find(".loading-popup .loading-title").html(`地址获取中`);
 					$doc.find(".loading-popup .swal2-html-container").html(`<div>已获取 ${proc} / ${selects.length} 个地址~</div>`);
 					// 请求间隔节流
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
-				temp.files = [data, {
+				return download.finishLinks(selection, [data, {
 					get: {
-						dir: v => v.file === false,
-						name: v => v.file_name,
-						size: v => v.size,
+						...this.selectionFields,
 						link: v => v.download_url,
 					},
 					headers: {
@@ -8153,8 +8323,7 @@ button.downloadSubtitle:disabled {
 							}
 						}
 					}
-				}];
-				base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+				}]);
 			} else {
 				throw new Error("提示：<br/>页面错误~");
 			}
@@ -8262,7 +8431,7 @@ button.downloadSubtitle:disabled {
 					</ul>
 				</div>`);
 				$button.css({ "margin-right": "10px", "display": "inline-block" });
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			base.waitForKeyElements(config.$uc.mount.share, (element) => {
 				temp.page = temp.main.detectPage();
@@ -8284,7 +8453,7 @@ button.downloadSubtitle:disabled {
 					</ul>
 				</div>`);
 				$button.css({ "margin-left": "10px", "display": "inline-block" });
-				element.append($button);
+				element.append(base.toolbar($button));
 			});
 		},
 		addInitButton() {
@@ -8303,8 +8472,13 @@ button.downloadSubtitle:disabled {
 				element.append($button);
 			});
 		},
-		async getLink() {
-			let selects = this.getSelectedList();
+		selectionFields: {
+			dir: v => v.file === false,
+			name: v => v.file_name,
+			size: v => v.size,
+		},
+		async getLink(selection) {
+			let selects = download.copySelection(selection) ?? this.getSelectedList();
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 			if (selects.every(item => !item.file)) throw new Error("提示：<br/>请打开文件夹后再勾选文件~");
 			if (temp.page === "home") {
@@ -8343,13 +8517,11 @@ button.downloadSubtitle:disabled {
 					$doc.find(".loading-popup .loading-title").html(`地址获取中`);
 					$doc.find(".loading-popup .swal2-html-container").html(`<div>已获取 ${proc} / ${selects.length} 个地址~</div>`);
 					// 请求间隔节流
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
-				temp.files = [data, {
+				return download.finishLinks(selection, [data, {
 					get: {
-						dir: v => v.file === false,
-						name: v => v.file_name,
-						size: v => v.size,
+						...this.selectionFields,
 						link: v => v.download_url,
 					},
 					headers: { "Cookie": String(document.cookie), "User-Agent": config.$uc.api.ua.main, "Sec-Ch-Ua": config.$uc.api.ua.secCh },
@@ -8365,8 +8537,7 @@ button.downloadSubtitle:disabled {
 							}
 						}
 					}
-				}];
-				base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+				}]);
 			} else if (temp.page === "share") {
 				const pwd_id = unsafeWindow.factStat?.ut?.baseParams?.pwd_id || // fast
 					unsafeWindow.factStat?.wa?.customStatParams?.pwd_id || // drive
@@ -8411,13 +8582,11 @@ button.downloadSubtitle:disabled {
 					$doc.find(".loading-popup .loading-title").html(`地址获取中`);
 					$doc.find(".loading-popup .swal2-html-container").html(`<div>已获取 ${proc} / ${selects.length} 个地址~</div>`);
 					// 请求间隔节流
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
-				temp.files = [data, {
+				return download.finishLinks(selection, [data, {
 					get: {
-						dir: v => v.file === false,
-						name: v => v.file_name,
-						size: v => v.size,
+						...this.selectionFields,
 						link: v => v.download_url,
 					},
 					headers: { "Cookie": String(document.cookie), "User-Agent": config.$uc.api.ua.main, "Sec-Ch-Ua": config.$uc.api.ua.secCh },
@@ -8433,8 +8602,7 @@ button.downloadSubtitle:disabled {
 							}
 						}
 					}
-				}];
-				base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+				}]);
 			} else {
 				throw new Error("提示：<br/>页面错误~");
 			}
@@ -8648,8 +8816,13 @@ button.downloadSubtitle:disabled {
 			const uuid = base.getStorage("LoginUuid");
 			return uuid;
 		},
-		async getLink() {
-			let selects = this.getSelectedList();
+		selectionFields: {
+			dir: v => v.Type !== 0,
+			name: v => v.FileName,
+			size: v => v.Size,
+		},
+		async getLink(selection) {
+			let selects = download.copySelection(selection) ?? this.getSelectedList();
 			if (selects.length === 0) throw new Error("提示：<br/>请先勾选要下载的文件哦~");
 			if (selects.every(item => item.Type !== 0)) throw new Error("提示：<br/>请打开文件夹后再勾选文件~");
 			if (temp.page === "home") {
@@ -8679,13 +8852,11 @@ button.downloadSubtitle:disabled {
 					res.forEach(val => {
 						selects[val.index].DownloadUrl = val.downloadUrl;
 					});
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
-				temp.files = [selects, {
+				return download.finishLinks(selection, [selects, {
 					get: {
-						dir: v => v.Type !== 0,
-						name: v => v.FileName,
-						size: v => v.Size,
+						...this.selectionFields,
 						link: v => v.DownloadUrl || v.DownloadURL,
 					},
 					headers: {},
@@ -8700,8 +8871,7 @@ button.downloadSubtitle:disabled {
 							}
 						}
 					}
-				}];
-				base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+				}]);
 			} else if (temp.page === "share") {
 				const token = this.getToken();
 				const uuid = this.getUUID();
@@ -8731,13 +8901,11 @@ button.downloadSubtitle:disabled {
 					res.forEach(val => {
 						selects[val.index].DownloadUrl = val.downloadUrl;
 					});
-					await base.sleep(1000);
+					if (!Array.isArray(selection) || i + batchSize < selects.length) await base.sleep(1000);
 				}
-				temp.files = [selects, {
+				return download.finishLinks(selection, [selects, {
 					get: {
-						dir: v => v.Type !== 0,
-						name: v => v.FileName,
-						size: v => v.Size,
+						...this.selectionFields,
 						link: v => v.DownloadUrl || v.DownloadURL,
 					},
 					headers: {},
@@ -8752,8 +8920,7 @@ button.downloadSubtitle:disabled {
 							}
 						}
 					}
-				}];
-				base.showMainDialog(config.base.dom.method[temp.mode].title, download.generateDOM(), config.base.dom.method[temp.mode].footer);
+				}]);
 			} else {
 				throw new Error("提示：<br/>页面错误~");
 			}
@@ -8838,7 +9005,7 @@ button.downloadSubtitle:disabled {
 				</button>`);
 				$button.addClass([...document.querySelector(`.mfy-button.upload-button[class^="mfy_h-button-module"]`)?.classList || []].filter(cls => /^mfy_h-button-module__[A-Za-z0-9_-]+$/.test(cls)).join(' '));
 				$button.find("svg").addClass([...document.querySelector(`[class^="icon"]`)?.classList || []].filter(cls => /^icon_[A-Za-z0-9]+$/.test(cls)).join(' '));
-				element.prepend($button);
+				element.prepend(base.toolbar($button));
 			});
 			base.waitForKeyElements(config.$123pan.mount.share, (element) => {
 				temp.page = temp.main.detectPage();
@@ -8860,7 +9027,7 @@ button.downloadSubtitle:disabled {
 				</button>`);
 				$button.addClass([...document.querySelector(`button[class*="mfy_h-button-module__primary"]`)?.classList || []].filter(cls => /^mfy_h-button-module__[A-Za-z0-9_-]+$/.test(cls)).join(' '));
 				$(".single-file-sharing-container-content").css({ "width": "415px" });
-				element.append($button);
+				element.append(base.toolbar($button));
 			});
 		},
 		addInitButton() {
@@ -8933,6 +9100,10 @@ button.downloadSubtitle:disabled {
 			// 智能默认设置
 			base.initDefaultConfig();
 			base.applyFluxVisibility();
+			// 其他标签页通过油猴修改模式后，切回本页时同步已挂载的按钮。
+			window.addEventListener("focus", () => {
+				if (base.toolbarOnly !== base.fluxSettings().only) base.applyFluxVisibility();
+			});
 			// 创建美化样式
 			base.addPanLinkerStyle();
 			// 创建按钮事件
@@ -8948,7 +9119,7 @@ button.downloadSubtitle:disabled {
 
 			// 脚本更新后提示消息
 			const storedVersion = base.getValue("setting_init").version;
-			if (!storedVersion || base.isNewerVersion(info.version, storedVersion)) {
+			if (!base.fluxSettings().only && (!storedVersion || base.isNewerVersion(info.version, storedVersion))) {
 				base.waitForKeyElements("body:not(.swal2-shown)", async () => {
 					await base.showUpdate();
 					const list = base.getValue("setting_init");
